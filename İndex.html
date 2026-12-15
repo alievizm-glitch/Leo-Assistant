@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leo — Sesli Asistan</title>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<style>
+  body { font-family: system-ui, sans-serif; background:#0f1115; color:#eaeaea; margin:0; padding:20px; }
+  h1 { font-size:22px; margin:0 0 16px; }
+  .card { background:#1a1d24; border-radius:12px; padding:16px; margin-bottom:14px; }
+  input { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid #333; background:#0f1115; color:#eaeaea; margin-bottom:8px; }
+  button { padding:10px 14px; border:0; border-radius:8px; background:#3b82f6; color:#fff; font-size:15px; margin:4px 4px 4px 0; }
+  button:disabled { background:#444; }
+  #status { font-size:14px; color:#9ca3af; margin-bottom:10px; }
+  #log { white-space:pre-wrap; font-size:15px; line-height:1.5; max-height:50vh; overflow:auto; }
+  .you { color:#93c5fd; }
+  .leo { color:#86efac; }
+</style>
+</head>
+<body>
+<h1>Leo — Sesli Asistan</h1>
+
+<div class="card">
+  <input id="clientId" placeholder="Google OAuth Client ID">
+  <input id="anthropicKey" placeholder="Anthropic API anahtarı (sk-ant-...)" type="password">
+  <button id="saveBtn">Kaydet</button>
+  <button id="gmailBtn">Gmail'i bağla</button>
+</div>
+
+<div class="card">
+  <div id="status">Hazır değil.</div>
+  <button id="briefBtn">Mail özeti</button>
+  <button id="listenBtn">Dinlemeyi başlat</button>
+  <button id="stopBtn" disabled>Durdur</button>
+</div>
+
+<div class="card">
+  <div id="log"></div>
+</div>
+
+<script>
+const DEFAULT_CLIENT_ID = "853687565731-b40pvbhp4d886gj8gq1itkgdhc7dc2aj.apps.googleusercontent.com";
+const WAKE = "leo danış";
+const MODEL = "claude-haiku-5-5";
+const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+
+const $ = id => document.getElementById(id);
+const log = (cls, text) => {
+  const p = document.createElement("div");
+  p.className = cls;
+  p.textContent = text;
+  $("log").appendChild(p);
+  $("log").scrollTop = $("log").scrollHeight;
+};
+const setStatus = t => $("status").textContent = t;
+
+// ---------- Ayarlar ----------
+$("clientId").value = localStorage.getItem("leo_client_id") || DEFAULT_CLIENT_ID;
+$("anthropicKey").value = localStorage.getItem("leo_anthropic_key") || "";
+$("saveBtn").onclick = () => {
+  localStorage.setItem("leo_client_id", $("clientId").value.trim());
+  localStorage.setItem("leo_anthropic_key", $("anthropicKey").value.trim());
+  setStatus("Ayarlar kaydedildi.");
+  initGmail();
+};
+
+// ---------- Ses çıkışı (TTS) ----------
+function speak(text) {
+  return new Promise(resolve => {
+    if (!("speechSynthesis" in window)) return resolve();
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    const voices = speechSynthesis.getVoices();
+    const az = voices.find(v => v.lang.toLowerCase().startsWith("az"))
+            || voices.find(v => v.lang.toLowerCase().startsWith("tr"));
+    if (az) u.voice = az;
+    u.lang = az ? az.lang : "az-AZ";
+    u.pitch = 0.8;
+    u.rate = 1.0;
+    u.onend = resolve;
+    u.onerror = resolve;
+    speechSynthesis.speak(u);
+  });
+}
+
+// ---------- Gmail ----------
+let gmailToken = null;
+let tokenClient = null;
+
+function initGmail() {
+  const clientId = localStorage.getItem("leo_client_id") || DEFAULT_CLIENT_ID;
+  if (!window.google) return;
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: clientId,
+    scope: GMAIL_SCOPE,
+    callback: resp => {
+      if (resp.error) { setStatus("Gmail yetkisi alınamadı: " + resp.error); return; }
+      gmailToken = resp.access_token;
+      setStatus("Gmail bağlı.");
+    }
+  });
+}
+window.addEventListener("load", () => setTimeout(initGmail, 500));
+
+$("gmailBtn").onclick = () => {
+  if (!tokenClient) initGmail();
+  if (!tokenClient) { setStatus("Google kütüphanesi yüklenemedi, sayfayı yenileyin."); return; }
+  tokenClient.requestAccessToken();
+};
+
+async function gmailGet(path) {
+  const r = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/" + path, {
+    headers: { Authorization: "Bearer " + gmailToken }
+  });
+  if (!r.ok) throw new Error("Gmail hatası " + r.status);
+  return r.json();
+}
+
+async function fetchMails(query, max = 10) {
+  const list = await gmailGet(`messages?q=${encodeURIComponent(query)}&maxResults=${max}`);
+  const out = [];
+  for (const ref of (list.messages || [])) {
+    const m = await gmailGet(`messages/${ref.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`);
+    const h = Object.fromEntries(m.payload.headers.map(x => [x.name, x.value]));
+    out.push({ from: h.From || "", subject: h.Subject || "(konu yok)", date: h.Date || "", snippet: m.snippet || "" });
+  }
+  return out;
+}
+
+// ---------- Claude ----------
+async function claude(messages, system, maxTokens = 1000) {
+  const key = localStorage.getItem("leo_anthropic_key");
+  if (!key) throw new Error("Anthropic anahtarı kayıtlı değil.");
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-api-key": key,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, system, messages })
+  });
+  if (!r.ok) throw new Error("Claude hatası " + r.status);
+  const d = await r.json();
+  return d.content.filter(b => b.type === "text").map(b => b.text).join("").trim();
+}
+
+const CHAT_SYSTEM = "Sen Leo adında, erkek sesiyle konuşan bir Azerbaycanca sesli asistansın. Kısa, doğal ve samimi cevap ver. Konuşma dilinde anlat, liste kullanma.";
+
+// ---------- Mail özeti ----------
+$("briefBtn").onclick = async () => {
+  if (!gmailToken) { setStatus("Önce Gmail'i bağlayın."); return; }
+  try {
+    setStatus("Mailler alınıyor...");
+    const newMails = await fetchMails("is:unread newer_than:2d");
+    const neglected = await fetchMails("is:unread is:important older_than:3d");
+    if (!newMails.length && !neglected.length) {
+      log("leo", "Leo: Yeni veya diqqət tələb edən mesaj yoxdur.");
+      await speak("Yeni və ya diqqət tələb edən mesaj yoxdur.");
+      setStatus("Hazır.");
+      return;
+    }
+    setStatus("Claude özetliyor...");
+    const system = "Sen kullanıcının sesli asistanısın. Kullanıcı Azerbaycanca konuşur. Mailleri önem sırasına koy ve en önemli 5 tanesini Azerbaycanca, konuşma dilinde kısa bir özet olarak anlat. Sadece sözlü metni yaz, başlık veya madde işareti kullanma.";
+    const text = await claude(
+      [{ role: "user", content: JSON.stringify({ new: newMails, neglected_important: neglected }, null, 2) }],
+      system, 800
+    );
+    log("leo", "Leo: " + text);
+    setStatus("Okunuyor...");
+    await speak(text);
+    setStatus("Hazır.");
+  } catch (e) {
+    setStatus("Hata: " + e.message);
+  }
+};
+
+// ---------- Sesle dinleme ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let chatting = false;
+let listening = false;
+const history = [];
+
+function startListening() {
+  if (!SR) { setStatus("Bu tarayıcı konuşma tanımayı desteklemiyor. Chrome kullanın."); return; }
+  recognition = new SR();
+  recognition.lang = "az-AZ";
+  recognition.continuous = true;
+  recognition.interimResults = false;
+
+  recognition.onresult = async e => {
+    const res = e.results[e.results.length - 1];
+    if (!res.isFinal) return;
+    const said = res.item(0).transcript.trim();
+    const low = said.toLowerCase();
+    log("you", "Siz: " + said);
+
+    if (!chatting) {
+      if (low.includes(WAKE) || low.includes("leo danış")) {
+        chatting = true;
+        recognition.stop();
+        await speak("Buyurun, dinləyirəm.");
+        setTimeout(() => listening && recognition.start(), 300);
+      }
+      return;
+    }
+
+    if (low.includes("çıx") || low.includes("sağ ol")) {
+      chatting = false;
+      await speak("Görüşənədək.");
+      return;
+    }
+
+    recognition.stop();
+    try {
+      history.push({ role: "user", content: said });
+      const reply = await claude(history, CHAT_SYSTEM, 500);
+      history.push({ role: "assistant", content: reply });
+      log("leo", "Leo: " + reply);
+      await speak(reply);
+    } catch (err) {
+      setStatus("Hata: " + err.message);
+    }
+    setTimeout(() => listening && recognition.start(), 300);
+  };
+
+  recognition.onend = () => { if (listening) setTimeout(() => recognition.start(), 300); };
+  recognition.onerror = e => setStatus("Ses hatası: " + e.error);
+
+  listening = true;
+  recognition.start();
+  $("listenBtn").disabled = true;
+  $("stopBtn").disabled = false;
+  setStatus("Dinliyor... 'Leo danış' deyin.");
+}
+
+function stopListening() {
+  listening = false;
+  chatting = false;
+  if (recognition) recognition.stop();
+  $("listenBtn").disabled = false;
+  $("stopBtn").disabled = true;
+  setStatus("Durduruldu.");
+}
+
+$("listenBtn").onclick = startListening;
+$("stopBtn").onclick = stopListening;
+</script>
+</body>
+</html>
