@@ -23,7 +23,7 @@
 
 <div class="card">
   <input id="clientId" placeholder="Google OAuth Client ID">
-  <input id="anthropicKey" placeholder="Anthropic API anahtarı (sk-ant-...)" type="password">
+  <input id="geminiKey" placeholder="Gemini API anahtarı (AIza...)" type="password">
   <button id="saveBtn">Kaydet</button>
   <button id="gmailBtn">Gmail'i bağla</button>
 </div>
@@ -42,7 +42,7 @@
 <script>
 const DEFAULT_CLIENT_ID = "853687565731-b40pvbhp4d886gj8gq1itkgdhc7dc2aj.apps.googleusercontent.com";
 const WAKE = "leo danış";
-const MODEL = "claude-haiku-5-5";
+const GEMINI_MODEL = "gemini-2.5-flash";
 const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
 const $ = id => document.getElementById(id);
@@ -57,10 +57,10 @@ const setStatus = t => $("status").textContent = t;
 
 // ---------- Ayarlar ----------
 $("clientId").value = localStorage.getItem("leo_client_id") || DEFAULT_CLIENT_ID;
-$("anthropicKey").value = localStorage.getItem("leo_anthropic_key") || "";
+$("geminiKey").value = localStorage.getItem("leo_gemini_key") || "";
 $("saveBtn").onclick = () => {
   localStorage.setItem("leo_client_id", $("clientId").value.trim());
-  localStorage.setItem("leo_anthropic_key", $("anthropicKey").value.trim());
+  localStorage.setItem("leo_gemini_key", $("geminiKey").value.trim());
   setStatus("Ayarlar kaydedildi.");
   initGmail();
 };
@@ -128,23 +128,30 @@ async function fetchMails(query, max = 10) {
   return out;
 }
 
-// ---------- Claude ----------
-async function claude(messages, system, maxTokens = 1000) {
-  const key = localStorage.getItem("leo_anthropic_key");
-  if (!key) throw new Error("Anthropic anahtarı kayıtlı değil.");
-  const r = await fetch("https://api.anthropic.com/v1/messages", {
+// ---------- Gemini (ücretsiz) ----------
+async function ask(messages, system, maxTokens = 800) {
+  const key = localStorage.getItem("leo_gemini_key");
+  if (!key) throw new Error("Gemini anahtarı kayıtlı değil.");
+  const contents = messages.map(m => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: [{ text: m.content }]
+  }));
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(key)}`;
+  const r = await fetch(url, {
     method: "POST",
-    headers: {
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true",
-      "content-type": "application/json"
-    },
-    body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, system, messages })
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents,
+      generationConfig: { maxOutputTokens: maxTokens }
+    })
   });
-  if (!r.ok) throw new Error("Claude hatası " + r.status);
+  if (!r.ok) {
+    const err = await r.text();
+    throw new Error("Gemini hatası " + r.status + ": " + err.slice(0, 200));
+  }
   const d = await r.json();
-  return d.content.filter(b => b.type === "text").map(b => b.text).join("").trim();
+  return (d.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("").trim();
 }
 
 const CHAT_SYSTEM = "Sen Leo adında, erkek sesiyle konuşan bir Azerbaycanca sesli asistansın. Kısa, doğal ve samimi cevap ver. Konuşma dilinde anlat, liste kullanma.";
@@ -162,9 +169,9 @@ $("briefBtn").onclick = async () => {
       setStatus("Hazır.");
       return;
     }
-    setStatus("Claude özetliyor...");
+    setStatus("Gemini özetliyor...");
     const system = "Sen kullanıcının sesli asistanısın. Kullanıcı Azerbaycanca konuşur. Mailleri önem sırasına koy ve en önemli 5 tanesini Azerbaycanca, konuşma dilinde kısa bir özet olarak anlat. Sadece sözlü metni yaz, başlık veya madde işareti kullanma.";
-    const text = await claude(
+    const text = await ask(
       [{ role: "user", content: JSON.stringify({ new: newMails, neglected_important: neglected }, null, 2) }],
       system, 800
     );
@@ -217,7 +224,7 @@ function startListening() {
     recognition.stop();
     try {
       history.push({ role: "user", content: said });
-      const reply = await claude(history, CHAT_SYSTEM, 500);
+      const reply = await ask(history, CHAT_SYSTEM, 500);
       history.push({ role: "assistant", content: reply });
       log("leo", "Leo: " + reply);
       await speak(reply);
